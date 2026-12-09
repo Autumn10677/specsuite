@@ -426,116 +426,17 @@ def flatfield_correction(
     return flatfielded_ims
 
 
-def peak_phase_shift(
-    ref_fft: np.ndarray,
-    data_fft: np.ndarray,
-    alpha: float = 0.5,
-) -> float:
-    """
-    Estimates the shift between two signals by finding the peak of the
-    phase correlation. This is a coarse estimate that can be refined
-    using the 'phase_slope_shift' function.
-
-    Parameters:
-    -----------
-    ref_fft :: np.ndarray
-        The Fourier transform of the reference signal.
-    data_fft :: np.ndarray
-        The Fourier transform of the data signal.
-    alpha :: float
-        A power to apply to the magnitude of the cross-correlation. This
-        can dampen or amplify the normalization factor, a factor of 0.5
-        has worked reasonably well as a default.
-
-    Returns:
-    --------
-    shift :: float
-        The estimated shift between the two signals. This can be a
-        non-integer value due to sub-pixel refinement.
-    """
-
-    # Calculates the phase correlation and applies a power to the magnitude
-    cross = np.conjugate(ref_fft) * data_fft
-    R = cross / np.clip(np.abs(cross) ** alpha, 1e-12, None)
-    corr = np.real(np.fft.ifft(R))
-
-    # Finds the index of the peak correlation, adjusts if necessary
-    i = np.argmax(corr)
-    N = len(corr)
-    if i > N // 2:
-        i -= N
-
-    # Sub-pixel quadratic refinement
-    im1 = (i - 1) % N
-    ip1 = (i + 1) % N
-    y0, y1, y2 = corr[im1], corr[i], corr[ip1]
-
-    # If the parabola is too flat, then the sub-pixel shift is likely not meaningful
-    denom = y0 - 2 * y1 + y2
-
-    if np.abs(denom) < 1e-12:
-        return float(i)
-
-    # Calculates the sub-pixel shift by finding the vertex of the parabola
-    sub = 0.5 * (y0 - y2) / denom
-    shift = i + sub
-
-    return shift
-
-
-def phase_slope_shift(
-    ref_fft: np.ndarray,
-    data_fft: np.ndarray,
-) -> float:
-    """
-    Estimates the sub-pixel shift between two signals by calculating the
-    slope of the phase correlation. This is a refinement step that can be
-    applied after finding the peak shift using 'peak_phase_shift'.
-
-    Parameters:
-    -----------
-    ref_fft :: np.ndarray
-        The Fourier transform of the reference signal.
-    data_fft :: np.ndarray
-        The Fourier transform of the data signal.
-
-    Returns:
-    --------
-    shift :: float
-        An estimate of the sub-pixel shift between the two signals.
-    """
-
-    # Calculates the phase correlation and unwraps it to prevent discontinuities
-    ratio = data_fft / ref_fft
-    phase = np.unwrap(np.angle(ratio))
-    freq = np.fft.fftfreq(len(phase))
-
-    # Finds frequencies within a reasonable bandpass to mitigate noise/systematics
-    power = np.abs(ref_fft) ** 2
-    low = np.percentile(power, 10)
-    high = np.percentile(power, 95)
-
-    # Masks undesired badpass
-    mask = (power > low) & (power < high)
-    mask &= freq != 0
-
-    # Triggers if too few frequencies are left over after masking
-    if np.sum(mask) < 5:
-        return 0.0
-
-    slope, _ = np.polyfit(freq[mask], phase[mask], 1)
-    return -slope / (2 * np.pi)
-
-
 def estimate_shift(
     ref_fft: np.ndarray,
     data_fft: np.ndarray,
+    percentile: float = 80,
+    debug: bool = False,
 ) -> float:
     """
     Attempts to estimate the sub-pixel shift between two signals.
-    This is done in two steps, first by finding the peak coarse
-    shift, then by refining this estimate using the slope of the phase
-    correlation.
+    This is done using a standard phase correlation technique,
+    and a parabola is fit to the highest 'thresh' quantile of
+    points
 
     Parameters:
     -----------
@@ -543,6 +444,11 @@ def estimate_shift(
         The Fourier transform of the reference signal.
     data_fft :: np.ndarray
         The Fourier transform of the data signal.
+    percentile :: float
+        Determines the lowest allowed percentile of points from
+        the IFT to fit a parabola to.
+    debug :: bool
+        Enables and optional debugging plot.
 
     Returns:
     --------
@@ -550,21 +456,51 @@ def estimate_shift(
         The estimated sub-pixel shift between the two signals.
     """
 
-    # Coarse, global estimate
-    coarse = peak_phase_shift(ref_fft, data_fft)
+    assert 0 < percentile < 100, "Invalid percentile, value must lie between 0-100!"
 
-    # Recenter data FFT
-    freq = np.fft.fftfreq(len(ref_fft))
-    data_fft_centered = data_fft * np.exp(2j * np.pi * freq * coarse)
+    # Used to avoid specific x-scale
+    length = len(ref_fft)
+    pixels = np.linspace(-length // 2, length // 2, length)
 
-    # Fine, local estimate
-    fine = phase_slope_shift(ref_fft, data_fft_centered)
+    # Calculates the phase correlation and applies a power to the magnitude
+    cross = np.conjugate(ref_fft) * data_fft
+    corr = np.real(np.fft.ifft(cross))
+    corr = (corr - np.min(corr)) / (np.max(corr) - np.min(corr))
 
-    # Enforce validity
-    if not np.isfinite(fine) or abs(fine) > 0.5:
-        fine = 0.0
+    # Handles an annoying index mismatch for odd length arrays
+    c = length % 2
 
-    return coarse + fine
+    # Helpful for fitting negative offsets rather than worrying about data wrapping
+    shifted_corr = np.full(corr.shape, None)
+    shifted_corr[: length // 2 + c] = corr[length // 2 :]
+    shifted_corr[length // 2 + c :] = corr[: length // 2]
+    shifted_corr = shifted_corr.astype(float)
+
+    # Extracts the top 'thresh' percentile of points
+    mask = shifted_corr > np.percentile(shifted_corr, q=percentile)
+
+    assert len(pixels[mask]) > 3, (
+        f"Only {len(pixels[mask])} points lie above percentile limit,"
+        + " so a parabola cannot be fit to the data."
+    )
+
+    # Fits a parabola to the remaining points
+    a, b, c = np.polyfit(pixels[mask], shifted_corr[mask], 2)
+    shift = -b / (2 * a)
+
+    # Optional debugging plot
+    if debug:
+        pix_ss = np.linspace(np.min(pixels[mask]), np.max(pixels[mask]), 1000)
+        plt.rcParams["figure.figsize"] = (5, 2)
+        plt.axvline(shift, color="k", ls="--")
+        plt.scatter(pixels[mask], shifted_corr[mask])
+        plt.plot(pix_ss, np.poly1d([a, b, c])(pix_ss))
+        plt.xlabel("Sub-Pixel Offset")
+        plt.ylabel("Offset Likelihood")
+        plt.ylim(0, 1)
+        plt.show()
+
+    return shift
 
 
 def convolve_to_resolution(
@@ -631,6 +567,7 @@ def correct_lightcurve_shifting(
     N_divisions: int = 1,
     model_flux: np.ndarray = None,
     mode: str = "median",
+    percentile: float = 80,
     poly_order: int = 3,
     apply_window: bool = True,
     progress: bool = False,
@@ -666,6 +603,9 @@ def correct_lightcurve_shifting(
         across each sub-region. 'fit' will use a polynomial with
         an order given by 'poly_order' to infer how offset varies
         along the dispersion axis of your flux array.
+    percentile :: float
+        Determines the lowest allowed percentile of points from
+        the IFT to fit a parabola to.
     poly_order :: int
         The polynomial order to use for 'fit' mode. To prevent
         issues with over-fitting, 'poly_order' must be less than
@@ -692,6 +632,7 @@ def correct_lightcurve_shifting(
         mode=mode,
         poly_order=poly_order,
         apply_window=apply_window,
+        percentile=percentile,
         progress=progress,
     )
 
@@ -712,6 +653,7 @@ def estimate_exposure_offsets(
     N_divisions: int = 1,
     mode: str = "median",
     poly_order: int = 3,
+    percentile: float = 80,
     apply_window: bool = True,
     progress: bool = False,
 ) -> np.ndarray:
@@ -747,6 +689,9 @@ def estimate_exposure_offsets(
         The order of polynomial to fit to sub-pixel offets. Only
         matters if 'fit' mode is used, and must be <= 'N_divisions'
         to prevent over-fitting errors.
+    percentile :: float
+        Determines the lowest allowed percentile of points from
+        the IFT to fit a parabola to.
     apply_window :: bool
         Controls whether or not the 'hanning' window is used to smooth
         out edge effects before performing phase correlation. Defaults
@@ -825,7 +770,7 @@ def estimate_exposure_offsets(
 
             # Estimates sub-pixel offsets
             data_fft = np.fft.fft(flux_data)
-            shift = estimate_shift(reference_freqs, data_fft)
+            shift = estimate_shift(reference_freqs, data_fft, percentile=percentile)
             offsets_temp.append(-shift)
 
         offsets_array[:, idx] = offsets_temp

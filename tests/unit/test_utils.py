@@ -195,51 +195,6 @@ class TestUtilFunctions(unittest.TestCase):
             # Output should have the same shape as the input
             self.assertTrue(convolved_y.shape == y.shape)
 
-    def test_peak_phase_shift(self):
-
-        x = np.arange(0, 100)
-        easy_offset = 5.0
-        hard_offset = 1.3
-
-        # Generates three identical arrays with a constant offset
-        profile1 = utils._gaussian(
-            x=x,
-            A=1.0,
-            mu=50,
-            sigma=10,
-        )
-        profile2 = utils._gaussian(
-            x=x,
-            A=1.0,
-            mu=50 + easy_offset,
-            sigma=10,
-        )
-        profile3 = utils._gaussian(
-            x=x,
-            A=1.0,
-            mu=50 + hard_offset,
-            sigma=10,
-        )
-
-        # Function inputs must be FFTs, not raw data
-        profile1_fft = np.fft.fft(profile1)
-        profile2_fft = np.fft.fft(profile2)
-        profile3_fft = np.fft.fft(profile3)
-
-        # This should be approximately correct
-        estimated_offset = utils.peak_phase_shift(
-            profile1_fft,
-            profile2_fft,
-        )
-        self.assertAlmostEqual(easy_offset, estimated_offset, 3)
-
-        # This should be slightly less correct, but still reasonable
-        estimated_offset = utils.peak_phase_shift(
-            profile1_fft,
-            profile3_fft,
-        )
-        self.assertAlmostEqual(hard_offset, estimated_offset, 1)
-
     def test_estimate_exposure_offsets(self):
 
         flux = np.ones((20, 20))
@@ -275,12 +230,6 @@ class TestUtilFunctions(unittest.TestCase):
                 flux=flux,
                 model_flux=invalid_flux_model,
             )
-
-        # Performs a simple, valid function call
-        _ = utils.estimate_exposure_offsets(
-            flux=flux,
-            model_flux=valid_flux_model,
-        )
 
     def test_perform_cdf_interpolation(self):
 

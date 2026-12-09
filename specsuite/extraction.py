@@ -21,7 +21,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 def generate_spatial_profile(
     image: np.ndarray,
     profile: str = "moffat",
-    profile_order: int = 7,
+    profile_order: int | np.ndarray = 3,
     bin_size: int = 8,
     repeat: bool = True,
     debug: bool = False,
@@ -42,7 +42,7 @@ def generate_spatial_profile(
         only valid options are...
             - moffat
             - gaussian
-    profile_order :: int
+    profile_order :: int | np.ndarray
         The order of the polynomial used to fit to each constant
         in the specified spatial profile (i.e., along the dispersion
         axis, the mean evolve as what order of polynomial?)
@@ -120,7 +120,13 @@ def generate_spatial_profile(
 
     # Fits for how PSF constants evolve along dispersion axis
     for idx in range(len(parameters)):
-        p = np.poly1d(np.polyfit(successful_cols, parameters[idx], profile_order))
+
+        if isinstance(profile_order, np.ndarray):
+            order = profile_order[idx]
+        else:
+            order = profile_order
+
+        p = np.poly1d(np.polyfit(successful_cols, parameters[idx], deg=order))
         coeffs.append(p(cols))
 
         if debug:
@@ -145,8 +151,14 @@ def boxcar_extraction(
     images: np.ndarray,
     backgrounds: np.ndarray,
     RN: float | np.ndarray = 0.0,
+    trace_order: int = 2,
+    bin_size: int = 16,
+    extraction_size: int = 50,
+    mode: str = "fit trace",
+    return_masks: bool = False,
+    progress: bool = False,
     debug: bool = False,
-):
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Performs a simple boxcar extraction on an image
     (or series of images). This assumes that both arrays
@@ -167,6 +179,25 @@ def boxcar_extraction(
         that have been subtracted off of your science images.
     RN :: float | np.ndarray
         The read noise associated with your detector.
+    trace_order :: int
+        The order of the polynomial fit to the signal trace
+        (only for 'fit trace' mode).
+    bin_size :: int
+        The x-axis bin size used for binning down each individual
+        exposure (only for 'fit trace' mode).
+    extraction_size :: int
+        How many y-pixels above and below the fitted trace
+        polynomial to extract flux from (only for 'fit trace' mode).
+    mode :: str
+        Determines which type of boxcar extraction to use. Currently,
+        valid modes are: (1) 'full' which sums along the cross-dispersion
+        axis, and (2) 'fit trace' which only extracts flux from a small
+        region around the trace.
+    return_masks :: bool
+        Returns an additional third array filled with each `boxcar_mask`
+        used during flux extraction (only for 'fit trace' mode).
+    progress :: bool
+        Enables progress bar (only for 'fit trace' mode).
     debug :: bool
         Allows for optional plotting.
 
@@ -180,11 +211,26 @@ def boxcar_extraction(
         exposure. Has a shape of (image index, pixel position).
     """
 
+    # Gives us arrays to modify without impacting user-end data
+    copied_images = images.copy()
+    copied_backgrounds = backgrounds.copy()
+
+    # Ensures shape is correct in case trace fitting is used
+    if isinstance(RN, int) or isinstance(RN, float):
+        copied_RN = np.full(
+            copied_images.shape,
+            fill_value=RN,
+        )
+    else:
+        copied_RN = RN.copy()
+
     # Handles single-image exposures by wrapping them in a list
-    if len(images.shape) != 3:
-        images = np.array([images])
-    if len(backgrounds.shape) != 3:
-        backgrounds = np.array([backgrounds])
+    if len(images.shape) == 2:
+        copied_images = np.array([copied_images])
+    if len(backgrounds.shape) == 2:
+        copied_backgrounds = np.array([copied_backgrounds])
+    if len(copied_RN.shape) == 2:
+        copied_RN = np.array([copied_RN for _ in range(len(copied_images))])
 
     # Checks that arrays are either 3D or a wrapped 2D exposure
     try:
@@ -192,35 +238,62 @@ def boxcar_extraction(
     except AssertionError:
         raise AssertionError("Both image arrays should be 2D or 3D.")
 
+    # Ensures that users are aware of available modes
+    valid_modes = ["full", "fit trace"]
+    assert (
+        mode in valid_modes
+    ), "Invalid 'mode', must be one of the following: " + ", ".join(valid_modes)
+
+    # Modifies copied arrays to change flux / noise calculation
+    if mode == "fit trace":
+
+        # Used for calculating boxcar mask
+        pixels = np.arange(images.shape[2])
+        y_grid = np.arange(images.shape[1])[:, None]
+
+        boxcar_masks = np.full(
+            shape=copied_images.shape,
+            fill_value=1.0,
+        )
+
+        # Iterates over single images since 'trace_fit()' takes one image
+        for idx in tqdm(
+            range(len(images)),
+            desc="Performing boxcar extraction",
+            disable=not progress,
+        ):
+
+            # Attempts to fit a nth-order polynomial to trace
+            _, _, _, p_trace = trace_fit(
+                image=np.nan_to_num(images[idx], nan=0.0),
+                bin=bin_size,
+                trace_order=trace_order,
+            )
+
+            # Injects NaNs so they are ignored during flux / error calculation
+            boxcar_mask = ~(np.abs(y_grid - p_trace(pixels)) <= extraction_size)
+            boxcar_masks[idx][boxcar_mask] *= 0.0
+
+            copied_images[idx][boxcar_mask] *= 0.0
+            copied_backgrounds[idx][boxcar_mask] *= 0.0
+            copied_RN[idx][boxcar_mask] *= 0.0
+
+            if debug:
+                plt.rcParams["figure.figsize"] = (5, 3)
+                plt.plot(pixels, p_trace(pixels), color="k")
+                plot_image(copied_images[idx], norm="log", figsize=(5, 3))
+
     # Assumes that 'images' and 'backgrounds' are 3D arrays
-    flux_array = np.sum(images, axis=1)
-    error_array = np.sqrt(np.sum(images + backgrounds + RN**2, axis=1))
-
-    if debug:
-        pixel_positions = np.array(range(len(flux_array[0])))
-
-        plt.rcParams["figure.figsize"] = (12, 4)
-        plt.errorbar(
-            pixel_positions,
-            flux_array[0],
-            yerr=error_array[0],
-            color="k",
-            label="First Exposure",
-            fmt="none",
+    flux_array = np.sum(copied_images, axis=1)
+    error_array = np.sqrt(
+        np.sum(
+            copied_images + copied_backgrounds + copied_RN**2,
+            axis=1,
         )
-        plt.plot(
-            pixel_positions,
-            np.median(flux_array, axis=0),
-            color="salmon",
-            label="Median Exposure",
-            zorder=-999,
-        )
-        plt.xlim(np.min(pixel_positions), np.max(pixel_positions))
-        plt.xlabel("Pixel Position (Dispersion Axis)")
-        plt.ylabel("Extracted Flux / Pixel")
-        plt.legend()
-        plt.show()
+    )
 
+    if mode == "fit trace" and return_masks:
+        return flux_array, error_array, boxcar_masks
     return flux_array, error_array
 
 
@@ -228,10 +301,9 @@ def horne_extraction(
     images: np.ndarray,
     backgrounds: np.ndarray,
     profile: str = "moffat",
-    profile_order: int = 3,
+    profile_order: int | np.ndarray = 3,
     RN: float | np.ndarray = 0.0,
     bin_size: int = 16,
-    max_iter: int = 5,
     masks: np.ndarray = None,
     return_spatial_profiles: bool = False,
     repeat: bool = True,
@@ -254,7 +326,7 @@ def horne_extraction(
     profile :: str
         Which type of 1D profile to use for generating a spatial
         profile. Valid options are 'moffat' or 'gaussian'.
-    profile_order :: int
+    profile_order :: int | np.ndarray
         The polynomial order that describes how the 1D profile (in the
         fitted spatial profile) changes with pixel position along the
         dispersion axis.
@@ -268,11 +340,6 @@ def horne_extraction(
         bin when generating a spatial profile. Generally, a higher value
         increases the probability that 'generate_spatial_profile()'
         converges, but the precision of the extracted profile is lower.
-    max_iter :: int
-        The number of iterations to repeat the Horne extraction algorithm
-        for. The cosmic ray masking has been removed, so the only benefit
-        from increasing 'max_iter' is the potential to get a better
-        constraint on the spatial profile.
     masks :: np.ndarray
         A single (or multiple) 2D mask containing pixels that represent
         known outliers in your data. This can be used to handle dead pixels,
@@ -334,42 +401,35 @@ def horne_extraction(
         # Initializes flux using median to mitigate cosmic rays
         f = np.sum(D - S, axis=0)
 
-        step = 0
+        # Should catch bad values caused by division with flux array
+        f = np.clip(f, 0, None)
+        normed_image = (D - S) / f
+        normed_image = np.nan_to_num(normed_image, nan=1.0, posinf=1.0)
 
-        # Iterates until erroneous pixels have been flagged and removed
-        while step < max_iter:
+        # Generates new spatial profile and variance estimate
+        P = generate_spatial_profile(
+            normed_image,
+            bin_size=bin_size,
+            profile=profile,
+            profile_order=profile_order,
+            repeat=repeat,
+            debug=False,
+        )
 
-            # Should catch bad values caused by division with flux array
-            f = np.clip(f, 0, None)
-            normed_image = (D - S) / f
-            normed_image = np.nan_to_num(normed_image, nan=1.0, posinf=1.0)
+        # Since we divide by V later, division by 0 should produce NaN values
+        V = RN**2 + np.abs(f * P.copy() + S)
+        V[V < 1e-20] = 0
 
-            # Generates new spatial profile and variance estimate
-            P = generate_spatial_profile(
-                normed_image,
-                bin_size=bin_size,
-                profile=profile,
-                profile_order=profile_order,
-                repeat=repeat,
-                debug=False,
-            )
+        # Re-calculates flux and variance using updated arrays
+        numerator = np.sum(M[idx] * P.copy() * (D - S) / V.copy(), axis=0)
+        denominator = np.sum(M[idx] * P.copy() ** 2 / V.copy(), axis=0)
 
-            V = RN**2 + np.abs(f * P.copy() + S)
-            V[V < 1e-20] = 0
-
-            # Re-calculates flux and variance using updated arrays
-            numerator = np.sum(M[idx] * P.copy() * (D - S) / V.copy(), axis=0)
-            denominator = np.sum(M[idx] * P.copy() ** 2 / V.copy(), axis=0)
-
-            f = numerator / denominator
-            f_var = np.sum(M[idx] * P, axis=0) / denominator
-
-            step += 1
-
-        flux[:, idx] = f
-        flux_err[:, idx] = np.sqrt(f_var)
+        # Assigns data to relevant arrays
+        flux[:, idx] = numerator / denominator
+        flux_err[:, idx] = np.sqrt(np.sum(M[idx] * P, axis=0) / denominator)
         all_spatial_profiles[idx] = P
 
+    # Transposed to place psuedo-wavelengths on x-axis
     flux = flux.T
     flux_err = flux_err.T
 
@@ -465,10 +525,10 @@ def trace_fit(
         initial_guess = [max(y_data), y_data.index(max(y_data)), 1]
 
         # Fit Gaussian to data
-        popt, pcov = curve_fit(_gaussian, x_data, y_data, p0=initial_guess)
+        popt, _ = curve_fit(_gaussian, x_data, y_data, p0=initial_guess)
 
         # Extract fitted parameters
-        A_fit, mu_fit, sigma_fit = popt
+        _, mu_fit, sigma_fit = popt
 
         # Appends fit parameters to lists
         locs = np.append(locs, mu_fit)
@@ -609,19 +669,27 @@ def estimate_extinction_coefficients(
     # Iterate over each wavelength bin in the flux array
     for wav_bin in range(len(flux[0])):
 
-        # Create a mask to exclude NaN values in the flux array
+        x = airmass
+        y = np.log(flux.T[wav_bin])
+        w = np.abs(flux.T[wav_bin]) / error.T[wav_bin]
+
+        # Create a mask to exclude NaN / Inf values
         mask = np.ones_like(airmass, dtype=bool)
-        mask[np.where(np.isnan(flux.T[wav_bin]))] = False
+        mask[np.where(np.isnan(w))] = False
+        mask[np.where(np.isinf(x))] = False
+        mask[np.where(np.isinf(y))] = False
+
+        # Nothing to fit to, so fill with a NaN
+        if np.all(mask is False):
+            taus = np.append(taus, np.nan)
+            taus_error = np.append(taus_error, np.nan)
+            continue
 
         # Use a try-except block to handle potential errors during the fitting process
         try:
 
             # Can run less that 'max_iterations' if fit converges
             for i in range(max_iterations):
-
-                x = airmass
-                y = np.log(flux.T[wav_bin])
-                w = np.abs(flux.T[wav_bin]) / error.T[wav_bin]
 
                 # Perform a weighted linear fit
                 best_fit, best_cov = np.polyfit(
@@ -645,8 +713,8 @@ def estimate_extinction_coefficients(
 
         # If the fitting process fails, append 0 to the taus and taus_error lists
         except ValueError:
-            taus = np.append(taus, 0)
-            taus_error = np.append(taus_error, 0)
+            taus = np.append(taus, np.nan)
+            taus_error = np.append(taus_error, np.nan)
 
     return taus, taus_error
 

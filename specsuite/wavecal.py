@@ -277,6 +277,7 @@ def match_features(
     rounding: int = 3,
     sigma: float = 2.0,
     order: int = 2,
+    progress: bool = False,
     debug: bool = False,
 ):
     """
@@ -312,6 +313,8 @@ def match_features(
     order :: int
         The polynomial order to fit to the matched features. We
         highly recommend keeping this at 'order=2'.
+    progress :: bool
+        Toggles an optional progress bar.
     debug :: bool
         Allows for diagnostic plots to be shown.
 
@@ -341,6 +344,7 @@ def match_features(
     for iteration in tqdm(
         range(iterations),
         desc="Matching Features",
+        disable=(not progress),
     ):
 
         # Calculates relevant triplet values for model points

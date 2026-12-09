@@ -13,7 +13,7 @@ bias = loading.average_matching_files(CAL_PATH, "bias", crop_bds=REGION)
 arc = loading.average_matching_files(CAL_PATH, "neon", crop_bds=REGION) - bias
 science = loading.collect_images_array(DATA_PATH, "toi3884", crop_bds=REGION) - bias
 
-locs, _ = warping.find_cal_lines(arc, std_variation=200)
+locs = warping.find_cal_lines(arc, std_variation=10)
 warp_model = warping.generate_warp_model(arc, locs)
 backgrounds = warping.extract_background(science, warp_model)
 science -= backgrounds

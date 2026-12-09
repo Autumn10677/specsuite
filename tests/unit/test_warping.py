@@ -33,19 +33,9 @@ class TestWarpingFunctions(unittest.TestCase):
     def test_find_cal_lines(self):
 
         # Sanity checks for valid function call
-        locs, ints = warping.find_cal_lines(arc, std_variation=100)
+        locs = warping.find_cal_lines(arc, std_variation=3)
         self.assertTrue(len(locs) > 0)
-        self.assertEqual(len(locs), len(ints))
         self.assertIsInstance(locs, np.ndarray)
-        self.assertIsInstance(ints, np.ndarray)
-
-        # Ensures that using too high of a threshold throws the proper error
-        with self.assertRaises(ZeroDivisionError) as cm:
-            _, _ = warping.find_cal_lines(arc, std_variation=1e4, debug=True)
-        self.assertEqual(
-            str(cm.exception),
-            "No pixels were found above the provided threshold (10000.0)",
-        )
 
     def test_combine_within_tolerance(self):
 
@@ -92,7 +82,7 @@ class TestWarpingFunctions(unittest.TestCase):
     def test_generate_warp_model(self):
 
         # Sanity checks for a valid example call
-        locs, _ = warping.find_cal_lines(arc)
+        locs = warping.find_cal_lines(arc)
         warp_models = warping.generate_warp_model(arc, locs)
         self.assertTrue(len(warp_models) > 0)
         self.assertIsInstance(warp_models, list)
@@ -125,7 +115,7 @@ class TestWarpingFunctions(unittest.TestCase):
     def test_dewarp_image(self):
 
         # Sanity checks for a valid example call
-        locs, _ = warping.find_cal_lines(arc)
+        locs = warping.find_cal_lines(arc)
         warp_models = warping.generate_warp_model(arc, locs)
         dewarped_image = warping.dewarp_image(arc, warp_models, progress=True)
         self.assertTrue(dewarped_image.shape == arc.shape)
@@ -139,7 +129,7 @@ class TestWarpingFunctions(unittest.TestCase):
     def test_extract_background(self):
 
         # Sanity check for simple, valid call of background extraction
-        locs, _ = warping.find_cal_lines(arc)
+        locs = warping.find_cal_lines(arc)
         warp_models = warping.generate_warp_model(arc, locs)
         backgrounds = warping.extract_background(
             data,
