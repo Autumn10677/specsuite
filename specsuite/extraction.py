@@ -21,7 +21,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 def generate_spatial_profile(
     image: np.ndarray,
     profile: str = "moffat",
-    profile_order: int = 7,
+    profile_order: int | np.ndarray = 3,
     bin_size: int = 8,
     repeat: bool = True,
     debug: bool = False,
@@ -42,7 +42,7 @@ def generate_spatial_profile(
         only valid options are...
             - moffat
             - gaussian
-    profile_order :: int
+    profile_order :: int | np.ndarray
         The order of the polynomial used to fit to each constant
         in the specified spatial profile (i.e., along the dispersion
         axis, the mean evolve as what order of polynomial?)
@@ -120,7 +120,13 @@ def generate_spatial_profile(
 
     # Fits for how PSF constants evolve along dispersion axis
     for idx in range(len(parameters)):
-        p = np.poly1d(np.polyfit(successful_cols, parameters[idx], profile_order))
+
+        if isinstance(profile_order, np.ndarray):
+            order = profile_order[idx]
+        else:
+            order = profile_order
+
+        p = np.poly1d(np.polyfit(successful_cols, parameters[idx], deg=order))
         coeffs.append(p(cols))
 
         if debug:
@@ -295,7 +301,7 @@ def horne_extraction(
     images: np.ndarray,
     backgrounds: np.ndarray,
     profile: str = "moffat",
-    profile_order: int = 3,
+    profile_order: int | np.ndarray = 3,
     RN: float | np.ndarray = 0.0,
     bin_size: int = 16,
     masks: np.ndarray = None,
@@ -320,7 +326,7 @@ def horne_extraction(
     profile :: str
         Which type of 1D profile to use for generating a spatial
         profile. Valid options are 'moffat' or 'gaussian'.
-    profile_order :: int
+    profile_order :: int | np.ndarray
         The polynomial order that describes how the 1D profile (in the
         fitted spatial profile) changes with pixel position along the
         dispersion axis.
@@ -663,19 +669,27 @@ def estimate_extinction_coefficients(
     # Iterate over each wavelength bin in the flux array
     for wav_bin in range(len(flux[0])):
 
-        # Create a mask to exclude NaN values in the flux array
+        x = airmass
+        y = np.log(flux.T[wav_bin])
+        w = np.abs(flux.T[wav_bin]) / error.T[wav_bin]
+
+        # Create a mask to exclude NaN / Inf values
         mask = np.ones_like(airmass, dtype=bool)
-        mask[np.where(np.isnan(flux.T[wav_bin]))] = False
+        mask[np.where(np.isnan(w))] = False
+        mask[np.where(np.isinf(x))] = False
+        mask[np.where(np.isinf(y))] = False
+
+        # Nothing to fit to, so fill with a NaN
+        if np.all(mask is False):
+            taus = np.append(taus, np.nan)
+            taus_error = np.append(taus_error, np.nan)
+            continue
 
         # Use a try-except block to handle potential errors during the fitting process
         try:
 
             # Can run less that 'max_iterations' if fit converges
             for i in range(max_iterations):
-
-                x = airmass
-                y = np.log(flux.T[wav_bin])
-                w = np.abs(flux.T[wav_bin]) / error.T[wav_bin]
 
                 # Perform a weighted linear fit
                 best_fit, best_cov = np.polyfit(
@@ -699,8 +713,8 @@ def estimate_extinction_coefficients(
 
         # If the fitting process fails, append 0 to the taus and taus_error lists
         except ValueError:
-            taus = np.append(taus, 0)
-            taus_error = np.append(taus_error, 0)
+            taus = np.append(taus, np.nan)
+            taus_error = np.append(taus_error, np.nan)
 
     return taus, taus_error
 
