@@ -467,10 +467,13 @@ def estimate_shift(
     corr = np.real(np.fft.ifft(cross))
     corr = (corr - np.min(corr)) / (np.max(corr) - np.min(corr))
 
+    # Handles an annoying index mismatch for odd length arrays
+    c = length % 2
+
     # Helpful for fitting negative offsets rather than worrying about data wrapping
     shifted_corr = np.full(corr.shape, None)
-    shifted_corr[: length // 2] = corr[length // 2 :]
-    shifted_corr[length // 2 :] = corr[: length // 2]
+    shifted_corr[: length // 2 + c] = corr[length // 2 :]
+    shifted_corr[length // 2 + c :] = corr[: length // 2]
     shifted_corr = shifted_corr.astype(float)
 
     # Extracts the top 'thresh' percentile of points
@@ -564,6 +567,7 @@ def correct_lightcurve_shifting(
     N_divisions: int = 1,
     model_flux: np.ndarray = None,
     mode: str = "median",
+    percentile: float = 80,
     poly_order: int = 3,
     apply_window: bool = True,
     progress: bool = False,
@@ -599,6 +603,9 @@ def correct_lightcurve_shifting(
         across each sub-region. 'fit' will use a polynomial with
         an order given by 'poly_order' to infer how offset varies
         along the dispersion axis of your flux array.
+    percentile :: float
+        Determines the lowest allowed percentile of points from
+        the IFT to fit a parabola to.
     poly_order :: int
         The polynomial order to use for 'fit' mode. To prevent
         issues with over-fitting, 'poly_order' must be less than
@@ -625,6 +632,7 @@ def correct_lightcurve_shifting(
         mode=mode,
         poly_order=poly_order,
         apply_window=apply_window,
+        percentile=percentile,
         progress=progress,
     )
 
@@ -645,6 +653,7 @@ def estimate_exposure_offsets(
     N_divisions: int = 1,
     mode: str = "median",
     poly_order: int = 3,
+    percentile: float = 80,
     apply_window: bool = True,
     progress: bool = False,
 ) -> np.ndarray:
@@ -680,6 +689,9 @@ def estimate_exposure_offsets(
         The order of polynomial to fit to sub-pixel offets. Only
         matters if 'fit' mode is used, and must be <= 'N_divisions'
         to prevent over-fitting errors.
+    percentile :: float
+        Determines the lowest allowed percentile of points from
+        the IFT to fit a parabola to.
     apply_window :: bool
         Controls whether or not the 'hanning' window is used to smooth
         out edge effects before performing phase correlation. Defaults
@@ -758,7 +770,7 @@ def estimate_exposure_offsets(
 
             # Estimates sub-pixel offsets
             data_fft = np.fft.fft(flux_data)
-            shift = estimate_shift(reference_freqs, data_fft)
+            shift = estimate_shift(reference_freqs, data_fft, percentile=percentile)
             offsets_temp.append(-shift)
 
         offsets_array[:, idx] = offsets_temp
