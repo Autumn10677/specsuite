@@ -4,11 +4,10 @@ import matplotlib.pyplot as plt
 
 from tqdm import tqdm
 import scipy.signal as signal
-from astropy.stats import mad_std
 from joblib import Parallel, delayed
 import warnings
 
-from .utils import plot_image
+from .utils import plot_image, _gaussian
 
 import sys
 
@@ -17,10 +16,11 @@ sys.tracebacklimit = 0
 
 def find_cal_lines(
     image: np.ndarray,
-    std_variation: float = 50.0,
+    std_variation: float = 3,
+    sigma: float = 5,
     row: int = None,
     debug: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> np.ndarray:
     """
     Finds pixel positions of spectral lines in a provided image. The
     image does not need to range from any specific wavelength to
@@ -34,6 +34,11 @@ def find_cal_lines(
     std_variation :: float
         How many standard deviations a peak must exceed the baseline to
         be counted as a line.
+    sigma :: float
+        The approximate standard deviation of the line emission profile
+        (units of pixels). While this does not need to be exact, the
+        performance of this function improves with more accurate values
+        for sigma.
     row :: int
         Which row to pull a 1D profile from. If no argument is
         provided, this function will default to the row at the center
@@ -45,90 +50,99 @@ def find_cal_lines(
     --------
     non_zero_indices :: np.ndarray
         List of pixel locations for detected lines.
-    rel_intensity :: np.ndarray
-        List of the relative intensity of the detected lines.
     """
 
+    # Defaults to median across spatial axis of image
     if row is None:
-        row = len(image) // 2
+        profile = np.nanmedian(image, axis=0)
+    else:
+        profile = image[row].copy()
 
-    # Extracts a single strip from the image
-    sample_light = image[row, :]
-    sample_locs = np.arange(len(sample_light))
+    # Masks out NaN values before FFT, also normalizes
+    profile[np.isnan(profile)] = np.nanmedian(profile)
+    profile /= np.max(profile)
 
-    # Masks out NaN values
-    sample_locs = sample_locs[~np.isnan(sample_light)]
-    sample_light = sample_light[~np.isnan(sample_light)]
+    # Determines that profile of each line emission to look for
+    pixels = np.array(range(len(profile)))
+    model = _gaussian(pixels, 1.0, np.mean(pixels), sigma)
 
-    # Filters light to only include peaks above a certain level
-    sample_std = mad_std(sample_light)
-    filtered_light = np.array(
-        [i if i > std_variation * sample_std else 0 for i in sample_light]
-    ).astype(float)
+    # 'model' is inverted to make zero-crossing positive
+    original_profile = profile.copy()
+    profile = np.gradient(profile)
+    model = -np.gradient(model)
 
-    if np.max(filtered_light) == 0.0:
-        raise ZeroDivisionError(
-            f"No pixels were found above the provided threshold ({std_variation})"
-        )
+    # Performs cross-correlation
+    cross_corr = np.fft.fftshift(
+        np.fft.ifftn(np.conj(np.fft.fftn(profile)) * np.fft.fftn(model))
+    )
+    cross_corr = np.clip(-np.flip(cross_corr.real), 0, None)
 
-    filtered_light /= np.max(filtered_light)
+    # Identifies pixels where pixel values lie above threshold
+    std = np.std(cross_corr)
+    mask = cross_corr / std > std_variation
 
-    non_zero_indices = []
-    rel_intensity = []
-    i = 0
+    # Splits 'pixels' into lists of adjacent, bright values
+    line_points = np.split(pixels[mask], np.where(np.diff(pixels[mask]) != 1)[0] + 1)
 
-    # Iterates over each pixel in 1D spectra
-    while i < len(filtered_light):
+    locations = np.array([])
 
-        # Finds non-zero values
-        if filtered_light[i] != 0:
+    for entry in line_points:
 
-            # Start of spectral line
-            start = i
+        # 3 points is minimum required for parabola to be fit
+        while len(entry) < 3:
 
-            # Runs while non-zero
-            while i < len(filtered_light) and filtered_light[i] != 0:
-                i += 1
+            lbound, rbound = (entry[0] - 1, entry[-1] + 1)
 
-            # End of spectral line
-            end = i - 1
+            # Prevents adding pixel located outside of the image
+            if lbound < 0:
+                entry = np.append(entry, rbound)
+            elif rbound > len(cross_corr):
+                entry = np.append(lbound, entry)
 
-            if sample_locs[start] != sample_locs[end]:
-                avg_index = (sample_locs[start] + sample_locs[end]) / 2
+            # Appends whichever pixel had higher cross-corr value
             else:
-                avg_index = sample_locs[start]
+                if cross_corr[lbound] > cross_corr[rbound]:
+                    entry = np.append(lbound, entry)
+                else:
+                    entry = np.append(entry, rbound)
 
-            non_zero_indices.append(avg_index)
-            rel_intensity.append(filtered_light[i - 1])
+        # Fits parabola to sequence of pixels + finds their center
+        coeffs = np.polyfit(entry, (original_profile)[entry], deg=2)
+        line_center = -coeffs[1] / (2 * coeffs[0])
 
-        else:
-            i += 1
+        # If line center is impossible (bad fit), throw it out
+        if (line_center < 0) or (line_center > len(original_profile)):
+            continue
+        if (line_center < entry[0]) or (line_center > entry[-1]):
+            continue
 
+        locations = np.append(locations, line_center)
+
+    # Optional plotting
     if debug:
-
-        # Create stacked plots
-        plt.rcParams["figure.figsize"] = (10, 6)
-
-        # Upper plot: Filtered light with detected peaks
-        plt.subplot(2, 1, 1)
-        for peak in non_zero_indices:
-            plt.axvline(peak, color="k", ls="--", alpha=0.5)
-        plt.plot(sample_locs, filtered_light)
-        plt.xlim(0, len(image[0]))
-        plt.ylim(0, 1.1)
-        plt.xlabel("Pixel")
-        plt.ylabel("Normalized and Filtered Flux")
-        plt.title(rf"Found {len(non_zero_indices)} Lines")
-
-        # Lower plot: Original image strip
-        plt.subplot(2, 1, 2)
-        plt.imshow(image, cmap="gray", aspect="auto", norm="log", origin="lower")
-        plt.axhline(row, color="red", ls="--")
-
-        plt.tight_layout()
+        fig, axs = plt.subplots(
+            2,
+            1,
+            figsize=(8, 5),
+            sharex=True,
+        )
+        axs[0].imshow(
+            image,
+            norm="log",
+            cmap="inferno",
+            aspect="auto",
+            origin="lower",
+        )
+        for x in locations:
+            axs[1].axvline(x, color="green")
+        axs[1].plot(pixels, cross_corr / std, color="k")
+        axs[1].set_yscale("log")
+        axs[1].set_ylim(std_variation, None)
+        axs[1].set_xlabel("Pixel Position (Dispersion Axis)", fontsize=15)
+        axs[1].set_ylabel("Cross-Correlation", fontsize=15)
         plt.show()
 
-    return np.array(non_zero_indices), np.array(rel_intensity)
+    return locations
 
 
 def combine_within_tolerance(values: np.ndarray, tolerance: float) -> np.ndarray:
