@@ -667,6 +667,13 @@ def _gmos_e2vDD_formatter(
         ),
         np.nan,
     )
+    combined_gain = np.full(
+        (
+            int(YSHAPE),
+            int(XSHAPE),
+        ),
+        np.nan,
+    )
 
     y_offset = 0
 
@@ -726,6 +733,10 @@ def _gmos_e2vDD_formatter(
                 y_offset : y_offset + DATA_YLEN,
                 total_offset : total_offset + DATALEN,
             ] = RN
+            combined_gain[
+                y_offset : y_offset + DATA_YLEN,
+                total_offset : total_offset + DATALEN,
+            ] = GAIN
 
         y_offset += DATA_YLEN
 
@@ -737,6 +748,7 @@ def _gmos_e2vDD_formatter(
 
     # Doing this to avoid having optional third return
     metadata[0]["RN"] = combined_RN
+    metadata[0]["GAIN"] = combined_gain
 
     return combined_data, metadata
 
